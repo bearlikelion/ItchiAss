@@ -9,7 +9,7 @@
   import { check, type Update } from "@tauri-apps/plugin-updater";
   import { relaunch } from "@tauri-apps/plugin-process";
   import * as api from "$lib/api";
-  import type { Game, Progress, Settings, Status, UploadFile } from "$lib/api";
+  import type { Game, Junk, Progress, Settings, UploadFile } from "$lib/api";
 
   let settings = $state<Settings | null>(null);
   let games = $state<Game[]>([]);
@@ -23,6 +23,9 @@
   let expanded = $state<number | null>(null);
   let files = $state<UploadFile[] | null>(null);
   let filesError = $state("");
+  let cleanDialog = $state<HTMLDialogElement>();
+  let junk = $state<Junk[]>([]);
+  let cleanIds = $state<number[]>([]);
 
   let q = $state("");
   let fClass = $state("");
@@ -52,16 +55,32 @@
   const owned = $derived(games.filter((g) => g.status !== "none"));
   const allSelected = $derived(filtered.length > 0 && filtered.every((g) => selected.has(g.game_id)));
   const updates = $derived(games.filter((g) => g.status === "update").length);
-  const active = $derived([...progress.values()].filter((p) => p.upload_id !== 0 || p.state === "error"));
+  // Upload 0 is the lookup of an item's files, which is only worth a line while it runs or when it fails.
+  const active = $derived([...progress.values()].filter((p) => p.upload_id !== 0 || !["done", "skipped"].includes(p.state)));
   const running = $derived(active.filter((p) => p.state === "downloading" || p.state === "extracting").length);
   const cancellable = $derived(active.filter((p) => p.state === "queued" || p.state === "downloading"));
+  const canClean = $derived(!cancellable.length && !running && !!(settings?.skip_engines.length || settings?.skip_types.trim()));
+  const cleaning = $derived(junk.filter((j) => cleanIds.includes(j.upload_id)));
+
+  const RANK = ["skipped", "queued", "downloading", "error"];
+  // The most important thing going on for each game, worked out once for the whole table.
+  const live = $derived.by(() => {
+    const states = new Map<number, { state: string; note: string | null }>();
+    for (const p of progress.values()) {
+      const state = p.state === "extracting" ? "downloading" : p.state;
+      if (RANK.indexOf(state) > RANK.indexOf(states.get(p.game_id)?.state ?? "")) states.set(p.game_id, { state, note: p.error });
+    }
+    return states;
+  });
+  const isBusy = (p: Progress) => ["queued", "downloading", "extracting"].includes(p.state);
+
   let wasBusy = false;
   $effect(() => {
     const busyNow = cancellable.length > 0 || running > 0;
     if (wasBusy && !busyNow) {
       const failed = active.filter((p) => p.state === "error").length;
       const done = active.filter((p) => p.state === "done").length;
-      notify("Downloads finished", failed ? `${done} done, ${failed} failed` : `${done} done`);
+      if (done || failed) notify("Downloads finished", failed ? `${done} done, ${failed} failed` : `${done} done`);
     }
     wasBusy = busyNow;
   });
@@ -99,7 +118,7 @@
     const lib = await run(games.length ? "Refreshing library…" : "Loading library…", api.library);
     if (!lib) return;
     const statuses = new Map(games.map((g) => [g.game_id, g.status]));
-    games = lib.map((g) => (statuses.get(g.game_id) === "update" ? { ...g, status: "update" } : g));
+    games = lib.map((g) => (g.status === "downloaded" && statuses.get(g.game_id) === "update" ? { ...g, status: "update" } : g));
     loaded = true;
   }
 
@@ -166,8 +185,11 @@
   }
 
   async function checkUpdates() {
-    const res = await run(`Checking ${owned.length} items for updates…`, () => api.checkUpdates(owned));
+    const list = owned;
+    const res = await run(`Checking ${list.length} items for updates…`, () => api.checkUpdates(list));
     if (!res) return;
+    const missed = list.length - Object.keys(res).length;
+    if (missed) error = `Couldn't check ${missed} of ${list.length} items. Try again in a moment.`;
     for (const g of games) {
       const s = res[g.game_id];
       if (s) g.status = s;
@@ -177,7 +199,7 @@
   function download(list: Game[]) {
     if (!list.length) return;
     const ids = new Set(list.map((g) => g.game_id));
-    for (const [k, p] of progress) if (ids.has(p.game_id)) progress.delete(k);
+    for (const [k, p] of progress) if (ids.has(p.game_id) && !isBusy(p)) progress.delete(k);
     api.download(list).catch((e) => (error = String(e)));
   }
 
@@ -204,13 +226,31 @@
 
   async function toggleSkip(f: UploadFile) {
     f.skipped = !f.skipped;
-    await api.setSkipped(f.id, f.skipped).catch((e) => (error = String(e)));
+    await api.setSkipped(f).catch((e) => (error = String(e)));
   }
 
   async function openFolder(g: Game) {
     await api.openFolder(g.game_id).catch((e) => (error = String(e)));
   }
 
+  async function findJunk() {
+    const found = await run("Looking for files to clean up…", api.findJunk);
+    if (!found) return;
+    junk = found.sort((a, b) => b.bytes - a.bytes);
+    cleanIds = junk.map((j) => j.upload_id);
+    cleanDialog?.showModal();
+  }
+
+  async function deleteJunk() {
+    cleanDialog?.close();
+    const freed = size(cleaning.reduce((n, j) => n + j.bytes, 0));
+    const ok = await run("Deleting files…", async () => (await api.deleteJunk(cleanIds), true));
+    if (ok) notify("Clean up finished", `Freed ${freed}.`);
+    const statuses = new Map((await api.cachedLibrary()).map((g) => [g.game_id, g.status]));
+    for (const g of games) if (statuses.get(g.game_id) === "none") g.status = "none";
+  }
+
+  const titleOf = (gameId: number) => games.find((g) => g.game_id === gameId)?.title ?? "";
   const downloadLabel = (g: Game) => (g.status === "update" ? "Update" : g.status === "downloaded" ? "Sync" : "Download");
 
   let menu: Menu | undefined;
@@ -227,7 +267,7 @@
           { text: "Open folder", enabled: g.status !== "none", action: () => openFolder(g) },
           { text: "Open itch.io page", enabled: !!g.url, action: () => openUrl(g.url!) },
           { item: "Separator" },
-          { text: downloadLabel(g), enabled: !["downloading", "queued"].includes(gameState(g.game_id)), action: () => download([g]) },
+          { text: downloadLabel(g), enabled: !["downloading", "queued"].includes(live.get(g.game_id)?.state ?? ""), action: () => download([g]) },
           { text: expanded === g.game_id ? "Hide files" : "Choose files", action: () => toggleFiles(g) },
         ],
       });
@@ -238,15 +278,11 @@
   }
 
   function cancelDownloads(list: Progress[]) {
-    api.cancel(list.map((p) => p.upload_id));
+    api.cancel(list);
   }
 
   function clearFilters() {
     q = fClass = fCreator = fStatus = fPlatform = "";
-  }
-
-  function gameError(gameId: number): string | undefined {
-    return [...progress.values()].find((p) => p.game_id === gameId && p.state === "error")?.error ?? undefined;
   }
 
   function toggleAll() {
@@ -254,30 +290,18 @@
     else filtered.forEach((g) => selected.add(g.game_id));
   }
 
-  function setStatus(gameId: number, status: Status) {
-    const g = games.find((x) => x.game_id === gameId);
-    if (g) g.status = status;
-  }
-
-  function gameState(gameId: number): string {
-    const ps = [...progress.values()].filter((p) => p.game_id === gameId);
-    if (ps.some((p) => p.state === "error")) return "error";
-    if (ps.some((p) => p.state === "downloading" || p.state === "extracting")) return "downloading";
-    if (ps.some((p) => p.state === "queued")) return "queued";
-    return "";
-  }
-
   function onProgress(p: Progress) {
-    progress.set(`${p.game_id}:${p.upload_id}`, p);
-    if (p.state !== "done") return;
-    const pending = [...progress.values()].some(
-      (x) => x.game_id === p.game_id && (x.state === "queued" || x.state === "downloading" || x.state === "extracting"),
-    );
-    if (!pending) setStatus(p.game_id, "downloaded");
+    const key = `${p.game_id}:${p.upload_id}`;
+    if (p.state === "found") progress.delete(key);
+    else progress.set(key, p);
+    if (isBusy(p)) return;
+    const all = [...progress.values()].filter((x) => x.game_id === p.game_id);
+    const g = games.find((x) => x.game_id === p.game_id);
+    if (g && !all.some(isBusy) && all.some((x) => x.state === "done")) g.status = all.every((x) => x.state === "done") ? "downloaded" : "update";
   }
 
   function clearFinished() {
-    for (const [k, p] of progress) if (p.state === "done" || p.state === "error" || p.state === "cancelled") progress.delete(k);
+    for (const [k, p] of progress) if (!isBusy(p)) progress.delete(k);
   }
 
   const mb = (n: number) => (n / 1048576).toFixed(1);
@@ -348,6 +372,16 @@
               <input type="checkbox" bind:checked={settings.cleanup} onchange={persist} disabled={!settings.extract} /> Delete archive after extract
             </label>
           </div>
+          <div class="skips">
+            <div class="pair" role="group" aria-label="Skip files made for">
+              <span class="muted">Skip files made for</span>
+              {#each [["unity", "Unity"], ["unreal", "Unreal"], ["godot", "Godot"]] as [id, name] (id)}
+                <label><input type="checkbox" value={id} bind:group={settings.skip_engines} onchange={persist} /> {name}</label>
+              {/each}
+            </div>
+            <label>Skip file types <input bind:value={settings.skip_types} onchange={persist} placeholder="blend, psd" /></label>
+            <button onclick={findJunk} disabled={!!busy || !canClean} title="Find skipped files among what you already downloaded">Clean up…</button>
+          </div>
         </div>
       {/if}
 
@@ -407,7 +441,7 @@
           </thead>
           <tbody>
             {#each filtered as g (g.game_id)}
-              {@const live = gameState(g.game_id)}
+              {@const now = live.get(g.game_id)}
               <tr class:selected={selected.has(g.game_id)} oncontextmenu={(e) => openMenu(e, g)}>
                 <td class="check">
                   <input
@@ -424,8 +458,8 @@
                 <td class="muted">{g.creator}</td>
                 <td class="muted">{g.classification}</td>
                 <td>
-                  {#if live}
-                    <span class="badge {live}" title={live === "error" ? gameError(g.game_id) : undefined}>{live === "error" ? "failed" : live}</span>
+                  {#if now}
+                    <span class="badge {now.state}" title={now.note}>{now.state === "error" ? "failed" : now.state}</span>
                   {:else}
                     <span class="badge {g.status}">{g.status === "none" ? "not downloaded" : g.status === "update" ? "update available" : "downloaded"}</span>
                   {/if}
@@ -444,7 +478,7 @@
                     >
                       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1Z" /></svg>
                     </button>
-                    <button class="dl" onclick={() => download([g])} disabled={live === "downloading" || live === "queued"}>{downloadLabel(g)}</button>
+                    <button class="dl" onclick={() => download([g])} disabled={now?.state === "downloading" || now?.state === "queued"}>{downloadLabel(g)}</button>
                   </div>
                 </td>
               </tr>
@@ -469,6 +503,7 @@
                             </label>
                             <span class="muted num">{size(f.size)}</span>
                             {#if f.downloaded}<span class="badge downloaded">downloaded</span>{/if}
+                            {#if f.filtered && f.skipped}<span class="muted small">skipped by your settings</span>{/if}
                           </li>
                         {/each}
                       </ul>
@@ -508,10 +543,10 @@
         <ul>
           {#each active as p (`${p.game_id}:${p.upload_id}`)}
             <li class={p.state}>
-              <span class="name">{p.filename || games.find((g) => g.game_id === p.game_id)?.title}</span>
+              <span class="name">{p.filename || titleOf(p.game_id)}</span>
               <progress max={p.total || 1} value={p.state === "done" ? p.total || 1 : p.received}></progress>
               <span class="info num">
-                {#if p.state === "error"}{p.error}{:else if p.state === "downloading"}{mb(p.received)} / {mb(p.total)} MB{:else if p.state === "queued" && p.error}{p.error}{:else if p.state === "cancelled"}cancelled, resumes next time{:else}{p.state}{/if}
+                {#if p.state === "error"}{p.error}{:else if p.state === "downloading"}{mb(p.received)} / {mb(p.total)} MB{:else if (p.state === "queued" || p.state === "done") && p.error}{p.error}{:else if p.state === "cancelled"}cancelled, resumes next time{:else}{p.state}{/if}
               </span>
               {#if p.state === "queued" || p.state === "downloading"}
                 <button class="ghost small-btn" onclick={() => cancelDownloads([p])} aria-label="Cancel {p.filename}">Cancel</button>
@@ -523,6 +558,38 @@
         </ul>
       </footer>
     {/if}
+
+    <dialog bind:this={cleanDialog} aria-labelledby="clean-title">
+      <h2 id="clean-title">Clean up downloads</h2>
+      {#if junk.length}
+        <p class="muted">These files match what you skip in Settings. Deleting them is permanent. Untick anything you want to keep.</p>
+        <ul class="junk">
+          {#each junk as j (j.upload_id)}
+            <li>
+              <label>
+                <input type="checkbox" value={j.upload_id} bind:group={cleanIds} />
+                <span class="fname">{titleOf(j.game_id)}</span>
+              </label>
+              <span class="muted num">{size(j.bytes)}</span>
+              <details>
+                <summary class="muted small">{j.whole ? `All of ${j.filename}` : `${j.files} file${j.files === 1 ? "" : "s"} in ${j.filename}`}</summary>
+                {#each j.paths as path (path)}<div class="path">{path.slice(settings.download_dir.length + 1)}</div>{/each}
+              </details>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <p class="muted">Nothing to clean up. None of your downloads match what you skip in Settings.</p>
+      {/if}
+      <div class="dialog-actions">
+        <button onclick={() => cleanDialog?.close()}>{junk.length ? "Cancel" : "Close"}</button>
+        {#if junk.length}
+          <button class="primary" onclick={deleteJunk} disabled={!cleaning.length}>
+            Delete {cleaning.reduce((n, j) => n + j.files, 0)} files ({size(cleaning.reduce((n, j) => n + j.bytes, 0))})
+          </button>
+        {/if}
+      </div>
+    </dialog>
   {/if}
 </main>
 
@@ -666,6 +733,18 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--s2) var(--s4);
+  }
+  .skips {
+    flex-basis: 100%;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--s2) var(--s5);
+    padding-top: var(--s3);
+    border-top: 1px solid var(--line);
+  }
+  .skips > button {
+    margin-left: auto;
   }
   .field-label {
     color: var(--muted);
@@ -901,7 +980,7 @@
   .files-row td {
     background: var(--raised);
   }
-  .files-row .small {
+  .files-row p.small {
     margin-bottom: var(--s2);
   }
   .files {
@@ -958,7 +1037,8 @@
     border: 1px solid currentColor;
     white-space: nowrap;
   }
-  .badge.none {
+  .badge.none,
+  .badge.skipped {
     color: var(--muted);
   }
   .badge.downloaded {
@@ -1025,6 +1105,63 @@
   progress {
     width: 100%;
     accent-color: var(--accent);
+  }
+
+  /* clean up */
+  dialog {
+    width: min(720px, 100% - 2 * var(--gutter));
+    max-height: 80vh;
+    box-sizing: border-box;
+    padding: var(--s5);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel);
+    color: var(--fg);
+  }
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+  }
+  dialog::backdrop {
+    background: rgb(0 0 0 / 0.5);
+  }
+  dialog h2,
+  dialog p {
+    margin: 0;
+  }
+  dialog h2 {
+    font-size: 18px;
+  }
+  .junk {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow: auto;
+    border-block: 1px solid var(--line);
+  }
+  .junk li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--s1) var(--s3);
+    padding: var(--s2) var(--s3) var(--s2) 0;
+  }
+  .junk label {
+    min-width: 0;
+  }
+  .junk details {
+    grid-column: 1 / -1;
+    padding-left: 24px;
+  }
+  .path {
+    font-size: 12px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--s2);
   }
 
   /* login */

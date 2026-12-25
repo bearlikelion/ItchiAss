@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -9,11 +9,14 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 
 use crate::api::{self, Upload};
+use crate::filter::Filter;
 use crate::state::{self, AppState, ManifestEntry, Settings, err};
 
 const ATTEMPTS: u32 = 3;
+pub const LOOKUPS: usize = 8;
 
 #[derive(Deserialize, Clone)]
 pub struct QueueItem {
@@ -21,6 +24,7 @@ pub struct QueueItem {
     pub key_id: u64,
     pub creator: String,
     pub title: String,
+    pub classification: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -32,17 +36,6 @@ struct Progress<'a> {
     total: u64,
     state: &'a str,
     error: Option<String>,
-}
-
-enum Stop {
-    Cancelled,
-    Failed(String),
-}
-
-impl From<String> for Stop {
-    fn from(e: String) -> Self {
-        Stop::Failed(e)
-    }
 }
 
 fn emit(app: &AppHandle, game_id: u64, u: Option<&Upload>, received: u64, total: u64, state: &str, error: Option<String>) {
@@ -106,18 +99,34 @@ fn write_entry(path: &Path, reader: &mut dyn Read) -> Result<(), String> {
     }
     let mut f = File::create(path).map_err(err)?;
     std::io::copy(reader, &mut f).map_err(err)?;
-    f.flush().map_err(err)
+    f.flush().map_err(err)?;
+    mark_program(path)
+}
+
+// Archives made on Windows carry no permissions, so programs are recognized by their first bytes.
+fn mark_program(_path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut head = Vec::new();
+        File::open(_path).and_then(|f| f.take(4).read_to_end(&mut head)).map_err(err)?;
+        let mach_o = matches!(head[..], [0xcf | 0xce, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe]);
+        if mach_o || head.starts_with(b"\x7fELF") || head.starts_with(b"#!") {
+            std::fs::set_permissions(_path, std::fs::Permissions::from_mode(0o755)).map_err(err)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub enum Kind {
     Zip,
     TarGz,
     SevenZ,
     Rar,
 }
 
-fn archive_kind(name: &str) -> Option<(Kind, &str)> {
+pub fn archive_kind(name: &str) -> Option<(Kind, &str)> {
     let lower = name.to_ascii_lowercase();
     [(".tar.gz", Kind::TarGz), (".tgz", Kind::TarGz), (".zip", Kind::Zip), (".7z", Kind::SevenZ), (".rar", Kind::Rar)]
         .into_iter()
@@ -125,14 +134,19 @@ fn archive_kind(name: &str) -> Option<(Kind, &str)> {
         .map(|(ext, k)| (k, &name[..name.len() - ext.len()]))
 }
 
-fn extract(kind: Kind, archive: &Path, dest: &Path) -> Result<(), String> {
+fn extract(kind: Kind, archive: &Path, dest: &Path, filter: &Filter) -> Result<(), String> {
+    // Files create their own folders, so when filtering, folder entries would only leave empty ones behind.
+    let target = |name: &str, is_dir: bool| {
+        let skip = if is_dir { !filter.is_empty() } else { filter.skips_entry(name) };
+        if skip { None } else { safe_join(dest, name) }
+    };
     std::fs::create_dir_all(dest).map_err(err)?;
     match kind {
         Kind::Zip => {
             let mut zip = zip::ZipArchive::new(File::open(archive).map_err(err)?).map_err(err)?;
             for i in 0..zip.len() {
                 let mut entry = zip.by_index(i).map_err(err)?;
-                let Some(path) = safe_join(dest, entry.name()) else { continue };
+                let Some(path) = target(entry.name(), entry.is_dir()) else { continue };
                 if entry.is_dir() {
                     std::fs::create_dir_all(&path).map_err(err)?;
                 } else if entry.is_file() {
@@ -146,8 +160,9 @@ fn extract(kind: Kind, archive: &Path, dest: &Path) -> Result<(), String> {
             for entry in tar.entries().map_err(err)? {
                 let mut entry = entry.map_err(err)?;
                 let name = entry.path().map_err(err)?.to_string_lossy().into_owned();
-                let Some(path) = safe_join(dest, &name) else { continue };
-                match entry.header().entry_type() {
+                let kind = entry.header().entry_type();
+                let Some(path) = target(&name, kind.is_dir()) else { continue };
+                match kind {
                     tar::EntryType::Directory => std::fs::create_dir_all(&path).map_err(err)?,
                     tar::EntryType::Regular => write_entry(&path, &mut entry)?,
                     _ => {}
@@ -156,7 +171,7 @@ fn extract(kind: Kind, archive: &Path, dest: &Path) -> Result<(), String> {
             Ok(())
         }
         Kind::SevenZ => sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, _| {
-            if let Some(path) = safe_join(dest, entry.name()) {
+            if let Some(path) = target(entry.name(), entry.is_directory()) {
                 if entry.is_directory() {
                     std::fs::create_dir_all(&path)?;
                 } else {
@@ -170,13 +185,14 @@ fn extract(kind: Kind, archive: &Path, dest: &Path) -> Result<(), String> {
             let mut rar = unrar::Archive::new(archive).open_for_processing().map_err(err)?;
             while let Some(header) = rar.read_header().map_err(err)? {
                 let entry = header.entry();
-                let target = safe_join(dest, &entry.filename.to_string_lossy());
-                rar = match target {
+                rar = match target(&entry.filename.to_string_lossy(), entry.is_directory()) {
                     Some(path) if entry.is_file() => {
                         if let Some(parent) = path.parent() {
                             std::fs::create_dir_all(parent).map_err(err)?;
                         }
-                        header.extract_to(&path).map_err(err)?
+                        let next = header.extract_to(&path).map_err(err)?;
+                        mark_program(&path)?;
+                        next
                     }
                     Some(path) => {
                         std::fs::create_dir_all(&path).map_err(err)?;
@@ -195,48 +211,90 @@ pub fn enqueue(app: AppHandle, items: Vec<QueueItem>) {
     let settings = st.settings();
     let Some(token) = settings.token.clone() else { return };
     let sem = st.semaphore(settings.parallel);
-
+    let mut lookups = Vec::new();
     for item in items {
-        let (app, settings, token, sem) = (app.clone(), settings.clone(), token.clone(), sem.clone());
-        tauri::async_runtime::spawn(async move {
-            let st = app.state::<AppState>();
-            let uploads = match api::uploads(&st.client, &token, item.game_id, item.key_id).await {
-                Ok(u) => u,
-                Err(e) => return emit(&app, item.game_id, None, 0, 0, "error", Some(e)),
-            };
-            let manifest = state::load_manifest(&settings.download_dir);
-            let todo: Vec<Upload> = uploads
-                .into_iter()
-                .filter(|u| u.downloadable() && !settings.skip_uploads.contains(&u.id) && !state::is_current(u, &manifest))
-                .collect();
-            if todo.is_empty() {
-                return emit(&app, item.game_id, None, 0, 0, "done", None);
-            }
-            for u in todo {
-                let cancel = st.cancel_flag(u.id);
-                emit(&app, item.game_id, Some(&u), 0, u.size.unwrap_or(0), "queued", None);
-                let (app, settings, token, sem, item) = (app.clone(), settings.clone(), token.clone(), sem.clone(), item.clone());
-                tauri::async_runtime::spawn(async move {
-                    let _permit = sem.acquire_owned().await;
-                    run_with_retry(&app, &settings, &token, &item, &u, &cancel).await;
-                    app.state::<AppState>().clear_cancel(u.id);
-                });
-            }
-        });
+        if let Some(cancel) = st.start_job((item.game_id, 0)) {
+            emit(&app, item.game_id, None, 0, 0, "queued", None);
+            lookups.push((item, cancel));
+        }
     }
+
+    tauri::async_runtime::spawn(async move {
+        let (app, settings, token, sem) = (&app, &settings, &token, &sem);
+        futures_util::stream::iter(lookups)
+            .for_each_concurrent(LOOKUPS, |(item, cancel)| async move {
+                let (state, note) = tokio::select! {
+                    _ = cancel.notified() => ("cancelled", None),
+                    r = queue_uploads(app, settings, token, sem, &item) => r.unwrap_or_else(|e| ("error", Some(e))),
+                };
+                app.state::<AppState>().end_job((item.game_id, 0));
+                emit(app, item.game_id, None, 0, 0, state, note);
+            })
+            .await;
+    });
 }
 
-async fn run_with_retry(app: &AppHandle, settings: &Settings, token: &str, item: &QueueItem, u: &Upload, cancel: &AtomicBool) {
-    for attempt in 1..=ATTEMPTS {
-        match download_one(app, settings, token, item, u, cancel).await {
-            Ok(()) => return,
-            Err(Stop::Cancelled) => return emit(app, item.game_id, Some(u), 0, 0, "cancelled", None),
-            Err(Stop::Failed(e)) if attempt == ATTEMPTS => return emit(app, item.game_id, Some(u), 0, 0, "error", Some(e)),
-            Err(Stop::Failed(e)) => {
-                emit(app, item.game_id, Some(u), 0, 0, "queued", Some(format!("retrying: {e}")));
-                tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
-            }
+// Starts a download for each missing upload and returns the outcome of the lookup itself.
+async fn queue_uploads(
+    app: &AppHandle,
+    settings: &Settings,
+    token: &str,
+    sem: &Arc<Semaphore>,
+    item: &QueueItem,
+) -> Result<(&'static str, Option<String>), String> {
+    let st = app.state::<AppState>();
+    let mut uploads = api::uploads(&st.client, token, item.game_id, item.key_id).await?;
+    uploads.retain(Upload::downloadable);
+    if uploads.is_empty() {
+        return Ok(("skipped", Some("This item has no downloadable files".into())));
+    }
+    uploads.retain(|u| settings.wants(u, &item.classification));
+    if uploads.is_empty() {
+        return Ok(("skipped", Some("Your settings skip every file. Use Files to pick some anyway.".into())));
+    }
+    let manifest = state::load_present(&settings.download_dir);
+    uploads.retain(|u| !state::is_current(u, &manifest));
+    if uploads.is_empty() {
+        return Ok(("done", None));
+    }
+    for u in uploads {
+        let job = (item.game_id, u.id);
+        let Some(cancel) = st.start_job(job) else { continue };
+        emit(app, item.game_id, Some(&u), 0, u.size.unwrap_or(0), "queued", None);
+        let (app, settings, token, sem, item) = (app.clone(), settings.clone(), token.to_string(), sem.clone(), item.clone());
+        tauri::async_runtime::spawn(async move {
+            // Only the transfer can be cancelled, unpacking always runs to the end.
+            let fetched = tokio::select! {
+                _ = cancel.notified() => None,
+                r = async {
+                    let permit = sem.acquire_owned().await;
+                    (fetch_with_retry(&app, &settings, &token, &item, &u).await, permit)
+                } => Some(r),
+            };
+            let (received, state, note) = match fetched {
+                None => (0, "cancelled", None),
+                Some((Err(e), _)) => (0, "error", Some(e)),
+                Some((Ok(received), _permit)) => match store(&app, &settings, &item, &u, received).await {
+                    Ok(note) => (received, "done", note),
+                    Err(e) => (0, "error", Some(e)),
+                },
+            };
+            app.state::<AppState>().end_job(job);
+            emit(&app, item.game_id, Some(&u), received, received, state, note);
+        });
+    }
+    Ok(("found", None))
+}
+
+async fn fetch_with_retry(app: &AppHandle, settings: &Settings, token: &str, item: &QueueItem, u: &Upload) -> Result<u64, String> {
+    let mut attempt = 1;
+    loop {
+        match fetch(app, settings, token, item, u).await {
+            Err(e) if attempt < ATTEMPTS => emit(app, item.game_id, Some(u), 0, 0, "queued", Some(format!("retrying: {e}"))),
+            result => return result,
         }
+        tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+        attempt += 1;
     }
 }
 
@@ -253,14 +311,9 @@ fn version_tag(u: &Upload) -> String {
     }
 }
 
-async fn download_one(app: &AppHandle, settings: &Settings, token: &str, item: &QueueItem, u: &Upload, cancel: &AtomicBool) -> Result<(), Stop> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Stop::Cancelled);
-    }
-    let st = app.state::<AppState>();
-    let root = &settings.download_dir;
-    let dir = game_dir(settings, item);
-    let fs_dir = long_path(&dir);
+// Downloads and verifies one upload, returning its size.
+async fn fetch(app: &AppHandle, settings: &Settings, token: &str, item: &QueueItem, u: &Upload) -> Result<u64, String> {
+    let fs_dir = long_path(&game_dir(settings, item));
     tokio::fs::create_dir_all(&fs_dir).await.map_err(err)?;
     let filename = sanitize(&u.filename);
     let file = fs_dir.join(&filename);
@@ -281,55 +334,73 @@ async fn download_one(app: &AppHandle, settings: &Settings, token: &str, item: &
         }
     }
 
-    let resp = api::download(&st.client, token, u.id, item.key_id, have).await?;
-    let resumed = have > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    if !resumed {
-        hasher = Md5::new();
-        have = 0;
-    }
-    let total = resp.content_length().map(|n| n + have).or(u.size).unwrap_or(0);
-    let mut out = tokio::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).await.map_err(err)?;
-    let mut received = have;
-    let mut last = Instant::now();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            out.flush().await.map_err(err)?;
-            return Err(Stop::Cancelled);
+    // Asking the server to resume a finished file is an error, so that case goes straight to the check.
+    if have == 0 || u.size != Some(have) {
+        let resp = api::download(&app.state::<AppState>().client, token, u.id, item.key_id, have).await?;
+        let resumed = have > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !resumed {
+            hasher = Md5::new();
+            have = 0;
         }
-        let chunk = chunk.map_err(err)?;
-        hasher.update(&chunk);
-        out.write_all(&chunk).await.map_err(err)?;
-        received += chunk.len() as u64;
-        if last.elapsed() > Duration::from_millis(250) {
-            last = Instant::now();
-            emit(app, item.game_id, Some(u), received, total, "downloading", None);
+        let total = resp.content_length().map(|n| n + have).or(u.size).unwrap_or(0);
+        let mut out = tokio::fs::OpenOptions::new().create(true).write(true).append(resumed).truncate(!resumed).open(&part).await.map_err(err)?;
+        emit(app, item.game_id, Some(u), have, total, "downloading", None);
+        let mut last = Instant::now();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(err)?;
+            hasher.update(&chunk);
+            out.write_all(&chunk).await.map_err(err)?;
+            have += chunk.len() as u64;
+            if last.elapsed() > Duration::from_millis(250) {
+                last = Instant::now();
+                emit(app, item.game_id, Some(u), have, total, "downloading", None);
+            }
         }
+        out.flush().await.map_err(err)?;
     }
-    out.flush().await.map_err(err)?;
-    drop(out);
 
     let got = format!("{:x}", hasher.finalize());
-    if let Some(want) = u.md5_hash.as_deref().filter(|h| !h.is_empty()) {
-        if !want.eq_ignore_ascii_case(&got) {
-            let _ = tokio::fs::remove_file(&part).await;
-            return Err(Stop::Failed(format!("md5 mismatch (expected {want}, got {got})")));
-        }
+    if let Some(want) = u.md5_hash.as_deref().filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(&got)) {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(format!("md5 mismatch (expected {want}, got {got})"));
     }
     tokio::fs::rename(&part, &file).await.map_err(err)?;
+    Ok(have)
+}
 
+// Unpacks and records a fetched upload, returning a note when it had to stay packed.
+async fn store(app: &AppHandle, settings: &Settings, item: &QueueItem, u: &Upload, received: u64) -> Result<Option<String>, String> {
+    let st = app.state::<AppState>();
+    let root = &settings.download_dir;
+    let dir = game_dir(settings, item);
+    let filename = sanitize(&u.filename);
     let mut path = dir.join(&filename);
     let mut extracted = false;
+    let mut note = None;
     if let Some((kind, stem)) = archive_kind(&filename).filter(|_| settings.extract) {
-        emit(app, item.game_id, Some(u), received, total, "extracting", None);
-        let dest = fs_dir.join(stem);
-        let (a, d) = (file.clone(), dest.clone());
-        tokio::task::spawn_blocking(move || extract(kind, &a, &d)).await.map_err(err)??;
-        if settings.cleanup {
-            tokio::fs::remove_file(&file).await.map_err(err)?;
+        emit(app, item.game_id, Some(u), received, received, "extracting", None);
+        let (file, dest) = (long_path(&path), long_path(&dir.join(stem)));
+        let filter = settings.filter(&item.classification, u.id);
+        let archive = file.clone();
+        let unpacked = tokio::task::spawn_blocking(move || {
+            let is_new = !dest.exists();
+            extract(kind, &archive, &dest, &filter).inspect_err(|_| {
+                if is_new {
+                    let _ = std::fs::remove_dir_all(&dest);
+                }
+            })
+        });
+        match unpacked.await.map_err(err)? {
+            Ok(()) => {
+                if settings.cleanup {
+                    tokio::fs::remove_file(&file).await.map_err(err)?;
+                }
+                path = dir.join(stem);
+                extracted = true;
+            }
+            Err(e) => note = Some(format!("saved, but couldn't unpack: {e}")),
         }
-        path = dir.join(stem);
-        extracted = true;
     }
 
     let _guard = st.manifest_lock.lock().await;
@@ -343,9 +414,8 @@ async fn download_one(app: &AppHandle, settings: &Settings, token: &str, item: &
         path,
         extracted,
     });
-    state::save_manifest(root, &m)?;
-    emit(app, item.game_id, Some(u), received, total, "done", None);
-    Ok(())
+    state::save_manifest(root, m)?;
+    Ok(note)
 }
 
 
@@ -387,10 +457,25 @@ mod tests {
         zw.write_all(b"png").unwrap();
         zw.start_file("../evil.txt", opts).unwrap();
         zw.write_all(b"x").unwrap();
+        zw.start_file("game.x86_64", opts).unwrap();
+        zw.write_all(b"\x7fELF...").unwrap();
+        zw.add_directory("Unity/Empty", opts).unwrap();
+        zw.start_file("Unity/hero.prefab", opts).unwrap();
+        zw.write_all(b"x").unwrap();
         zw.finish().unwrap();
-        extract(Kind::Zip, &zip_path, &tmp.join("a")).unwrap();
+        extract(Kind::Zip, &zip_path, &tmp.join("a"), &Filter::default()).unwrap();
         assert_eq!(std::fs::read(tmp.join("a/sprites/hero.png")).unwrap(), b"png");
         assert!(!tmp.join("evil.txt").exists());
+        assert!(tmp.join("a/Unity/hero.prefab").exists() && tmp.join("a/Unity/Empty").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runs = |p: &str| tmp.join(p).metadata().unwrap().permissions().mode() & 0o111 != 0;
+            assert!(runs("a/game.x86_64") && !runs("a/sprites/hero.png"));
+        }
+
+        extract(Kind::Zip, &zip_path, &tmp.join("filtered"), &Filter::new(&["unity".to_string()].into(), "")).unwrap();
+        assert!(tmp.join("filtered/sprites/hero.png").exists() && !tmp.join("filtered/Unity").exists());
 
         let tgz_path = tmp.join("b.tar.gz");
         let gz = flate2::write::GzEncoder::new(File::create(&tgz_path).unwrap(), flate2::Compression::fast());
@@ -400,7 +485,7 @@ mod tests {
         h.set_cksum();
         tw.append_data(&mut h, "dir/tile.png", &b"abc"[..]).unwrap();
         tw.into_inner().unwrap().finish().unwrap();
-        extract(Kind::TarGz, &tgz_path, &tmp.join("b")).unwrap();
+        extract(Kind::TarGz, &tgz_path, &tmp.join("b"), &Filter::default()).unwrap();
         assert_eq!(std::fs::read(tmp.join("b/dir/tile.png")).unwrap(), b"abc");
 
         std::fs::remove_dir_all(&tmp).unwrap();

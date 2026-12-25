@@ -16,7 +16,16 @@ Run the backend tests with `cargo test` inside `src-tauri/`, and type check the 
 
 Downloads land in `<folder>/<creator>/<title>/`, or `<folder>/<title>/` with the creator setting off.
 `.itchiass.json` in the download folder records which version of each file you have, which is what update checks compare against.
+Its paths are relative to the download folder, and entries whose files are gone count as not downloaded.
 Zip, tar.gz, 7z and rar archives are extracted into a folder named after the archive.
+
+## How skipping works
+
+`src-tauri/src/filter.rs` holds the rules for what belongs to Unity, Unreal or Godot, and both downloads and Clean up use them.
+A file is skipped by its type, such as `.unitypackage` or `.uasset`.
+An archive or folder is skipped by its name, but only when it names nothing else you keep, so `Pack_Unity` is skipped and `Pack_Unity_FBX` is not.
+Items itch.io classifies as games are never filtered, and neither is anything inside a built app or a file ticked by hand under **Files**.
+Clean up only looks at files recorded in `.itchiass.json`.
 
 ## Linux icon in dev
 

@@ -30,7 +30,13 @@ Zip files unpack themselves, and **Check updates** tells you when a creator post
 
 - Everything goes into your Downloads folder under **ItchiAss**, with one folder per creator. You can change this in **Settings**.
 - Click **Files** on anything to choose which files you want, for example skipping the Unity version when you only use Godot.
-- The folder button opens where something was saved.
+- Only want files for your engine?
+  Under **Settings**, tick what to skip: Unity, Unreal, Godot, or any file type you type in.
+  Skipped files aren't downloaded, and they're left out when a mixed zip unpacks.
+- Already downloaded things you don't want?
+  **Clean up** in **Settings** lists every file that matches what you skip, and deletes only what you leave ticked.
+- The folder button opens where something was saved, and so does right clicking an item and choosing **Open folder**.
+- If you delete something from your computer, it goes back to "not downloaded" so you can get it again.
 - The app updates itself when a new version comes out.
 - Items from itch.io bundles only show up after you claim them on the itch.io website.
 
