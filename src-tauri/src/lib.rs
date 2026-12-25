@@ -287,7 +287,9 @@ pub fn run() {
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let mut settings = Settings::load(&settings_path);
             if settings.download_dir.as_os_str().is_empty() {
-                settings.download_dir = app.path().download_dir()?.join("ItchiAss");
+                // Minimal Linux installs don't name a Downloads folder.
+                let downloads = app.path().download_dir().or_else(|_| app.path().home_dir().map(|home| home.join("Downloads")))?;
+                settings.download_dir = downloads.join("ItchiAss");
             }
             let parallel = settings.parallel;
             app.manage(AppState {
