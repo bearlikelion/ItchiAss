@@ -294,7 +294,7 @@ pub fn run() {
             let parallel = settings.parallel;
             app.manage(AppState {
                 client: reqwest::Client::builder()
-                    .user_agent("ItchiAss/0.1")
+                    .user_agent(concat!("ItchiAss/", env!("CARGO_PKG_VERSION")))
                     .connect_timeout(Duration::from_secs(20))
                     .read_timeout(Duration::from_secs(60))
                     .build()?,

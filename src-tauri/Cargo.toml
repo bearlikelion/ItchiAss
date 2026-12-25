@@ -1,6 +1,6 @@
 [package]
 name = "itchiass"
-version = "0.1.0"
+version = "0.2.0"
 description = "itch.io library downloader"
 authors = ["Mark Arneman"]
 edition = "2024"
