@@ -43,17 +43,26 @@ If linuxdeploy fails on strip, run it as `NO_STRIP=true bun run appimage`.
 
 ## Releasing
 
-1. Bump `version` in `src-tauri/tauri.conf.json` and commit it to `main`.
-2. Tag that commit `v<version>` (for example `v0.2.0`) and push the tag.
+1. Bump `version` in `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `package.json`.
+2. Write `patchnotes/v<version>.md`, which becomes the release text.
+3. Commit both to `main`, tag that commit `v<version>` (for example `v0.2.0`) and push the tag.
 
-`.github/workflows/release.yml` then builds Windows, macOS (Apple Silicon and Intel) and Linux and publishes a GitHub release.
-The build stops early if the tag isn't on `main` or doesn't match the version in `tauri.conf.json`.
-Release files are named `ItchiAssets.exe`, `ItchiAssets_AppleSilicon.dmg`, `ItchiAssets_Intel.dmg`, `ItchiAssets.AppImage` and `ItchiAssets.deb`, which keeps the README download links stable.
-The in-app updater reads `latest.json` from the newest release of `bearlikelion/ItchiAssets`.
+`.github/workflows/release.yml` then builds everything on the build server and publishes a GitHub release.
+It stops early if the tag isn't on `main`, doesn't match the version in `tauri.conf.json` or has no patch notes, and nothing is published unless every platform builds.
+Running the workflow by hand from the Actions tab builds the same files without publishing them.
+
+All of the building is in `packaging/release.sh`:
+
+- Linux and Windows each build in their own container from `packaging/Dockerfile`, Windows with MinGW.
+- Mac builds with osxcross into one app for both Apple Silicon and Intel.
+
+Release files are named `ItchiAssets.exe`, `ItchiAssets_Mac.zip`, `ItchiAssets.AppImage` and `ItchiAssets.deb`, which keeps the README download links stable.
+The in-app updater reads `latest.json` from the newest release of `bearlikelion/ItchiAss`.
 
 One-time setup:
 
 1. The updater signing key lives at `~/.tauri/itchiassets.key`, with its public half in `tauri.conf.json`. Keep a backup, since losing it means installed copies can never update again.
-2. Add repository secrets `TAURI_SIGNING_PRIVATE_KEY` (the contents of that key file) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (empty).
+2. Add the repository secret `TAURI_SIGNING_PRIVATE_KEY` (the contents of that key file). The key has no password.
+3. The build server needs a GitHub runner for this repository, which the `github_runner` Ansible role sets up.
 
 macOS and Windows builds are unsigned, so both warn on first launch until signing certificates are added to the workflow.

@@ -15,6 +15,7 @@ vite.config.ts.timestamp-*
 *.pdb
 
 # Local release builds
+/dist/
 /ItchiAssets.AppImage
 /ItchiAssets.exe
 

@@ -12,10 +12,9 @@ Pick the file for your computer:
 
 | Your computer | Download |
 | --- | --- |
-| Windows | [ItchiAssets.exe](https://github.com/bearlikelion/ItchiAssets/releases/latest/download/ItchiAssets.exe) |
-| Mac with an M1 chip or newer | [ItchiAssets_AppleSilicon.dmg](https://github.com/bearlikelion/ItchiAssets/releases/latest/download/ItchiAssets_AppleSilicon.dmg) |
-| Older Intel Mac | [ItchiAssets_Intel.dmg](https://github.com/bearlikelion/ItchiAssets/releases/latest/download/ItchiAssets_Intel.dmg) |
-| Linux | [ItchiAssets.AppImage](https://github.com/bearlikelion/ItchiAssets/releases/latest/download/ItchiAssets.AppImage) |
+| Windows | [ItchiAssets.exe](https://github.com/bearlikelion/ItchiAss/releases/latest/download/ItchiAssets.exe) |
+| Mac | [ItchiAssets_Mac.zip](https://github.com/bearlikelion/ItchiAss/releases/latest/download/ItchiAssets_Mac.zip) |
+| Linux | [ItchiAssets.AppImage](https://github.com/bearlikelion/ItchiAss/releases/latest/download/ItchiAssets.AppImage) |
 
 ## How to use it
 
@@ -45,7 +44,8 @@ Zip files unpack themselves, and **Check updates** tells you when a creator post
 The app isn't signed by Microsoft or Apple yet, so your computer will be cautious the first time you open it.
 
 - **Windows:** on "Windows protected your PC", click **More info**, then **Run anyway**.
-- **Mac:** open **System Settings**, go to **Privacy & Security**, scroll down and click **Open Anyway**.
+- **Mac:** unzip it, move **ItchiAssets** to your Applications folder and open it once.
+  Then open **System Settings**, go to **Privacy & Security**, scroll down and click **Open Anyway**.
 - **Linux:** right click the file, open **Properties**, and turn on **Allow executing file as program**.
 
 ## For developers

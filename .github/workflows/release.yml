@@ -3,78 +3,45 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Builds everything without publishing it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  # One job, so nothing is published unless every platform builds.
+  release:
+    runs-on: [self-hosted, build]
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Tag must be on main
+      - name: Tag must be on main, match the app version and have patch notes
+        if: github.ref_type == 'tag'
         run: |
-          git fetch origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
-
-      - name: Tag must match the app version
-        run: |
-          version=$(jq -r .version src-tauri/tauri.conf.json)
+          version=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::Tag $GITHUB_REF_NAME does not match version $version in src-tauri/tauri.conf.json"; exit 1; }
-
-  build:
-    needs: check
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            args: "--bundles appimage,deb"
-            asset: "ItchiAssets[ext]"
-          - platform: windows-latest
-            args: "--bundles nsis"
-            asset: "ItchiAssets[ext]"
-          - platform: macos-latest
-            args: "--target aarch64-apple-darwin --bundles app,dmg"
-            asset: "ItchiAssets_AppleSilicon[ext]"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
-            asset: "ItchiAssets_Intel[ext]"
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          [ -f "patchnotes/$GITHUB_REF_NAME.md" ] || { echo "::error::patchnotes/$GITHUB_REF_NAME.md is missing"; exit 1; }
 
       - uses: oven-sh/setup-bun@v2
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - run: bun install
-
-      - uses: tauri-apps/tauri-action@v0
+      - run: packaging/release.sh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tauriScript: bun tauri
-          tagName: ${{ github.ref_name }}
-          releaseName: ItchiAss(ets) ${{ github.ref_name }}
-          releaseBody: See the README for install steps.
-          releaseDraft: false
-          includeUpdaterJson: true
-          releaseAssetNamePattern: ${{ matrix.asset }}
-          args: --config src-tauri/tauri.updater.conf.json ${{ matrix.args }}
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sSfL https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gh_2.108.0_linux_amd64/bin/gh" release create "$GITHUB_REF_NAME" dist/* --title "ItchiAss(ets) $GITHUB_REF_NAME" --notes-file "patchnotes/$GITHUB_REF_NAME.md"
