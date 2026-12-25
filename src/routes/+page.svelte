@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import { LogicalPosition } from "@tauri-apps/api/dpi";
+  import { Menu } from "@tauri-apps/api/menu";
   import { open } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
@@ -209,6 +211,32 @@
     await api.openFolder(g.game_id).catch((e) => (error = String(e)));
   }
 
+  const downloadLabel = (g: Game) => (g.status === "update" ? "Update" : g.status === "downloaded" ? "Sync" : "Download");
+
+  let menu: Menu | undefined;
+  async function openMenu(e: MouseEvent, g: Game) {
+    e.preventDefault();
+    // Without a position the menu lands in the wrong place on Wayland.
+    const at = new LogicalPosition(e.clientX, e.clientY);
+    const previous = menu;
+    menu = undefined;
+    try {
+      await previous?.close();
+      menu = await Menu.new({
+        items: [
+          { text: "Open folder", enabled: g.status !== "none", action: () => openFolder(g) },
+          { text: "Open itch.io page", enabled: !!g.url, action: () => openUrl(g.url!) },
+          { item: "Separator" },
+          { text: downloadLabel(g), enabled: !["downloading", "queued"].includes(gameState(g.game_id)), action: () => download([g]) },
+          { text: expanded === g.game_id ? "Hide files" : "Choose files", action: () => toggleFiles(g) },
+        ],
+      });
+      await menu.popup(at);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   function cancelDownloads(list: Progress[]) {
     api.cancel(list.map((p) => p.upload_id));
   }
@@ -380,7 +408,7 @@
           <tbody>
             {#each filtered as g (g.game_id)}
               {@const live = gameState(g.game_id)}
-              <tr class:selected={selected.has(g.game_id)}>
+              <tr class:selected={selected.has(g.game_id)} oncontextmenu={(e) => openMenu(e, g)}>
                 <td class="check">
                   <input
                     type="checkbox"
@@ -416,9 +444,7 @@
                     >
                       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1Z" /></svg>
                     </button>
-                    <button class="dl" onclick={() => download([g])} disabled={live === "downloading" || live === "queued"}>
-                      {g.status === "update" ? "Update" : g.status === "downloaded" ? "Sync" : "Download"}
-                    </button>
+                    <button class="dl" onclick={() => download([g])} disabled={live === "downloading" || live === "queued"}>{downloadLabel(g)}</button>
                   </div>
                 </td>
               </tr>
